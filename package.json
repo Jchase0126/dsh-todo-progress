@@ -1,0 +1,50 @@
+{
+  "name": "dsh-todo-progress",
+  "version": "1.0.0",
+  "description": "Per-task progress bars for the deepseek harness todo list.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jchase0126/dsh-todo-progress.git"
+  },
+  "homepage": "https://github.com/Jchase0126/dsh-todo-progress#readme",
+  "bugs": {
+    "url": "https://github.com/Jchase0126/dsh-todo-progress/issues"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/host.test.mjs && node test/client.test.mjs",
+    "check": "node --check index.js && node --check client.js"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "package.json",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
