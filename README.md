@@ -23,7 +23,7 @@
 
 安装后确认 `dsh-todo-progress` 已启用；若界面还没出现进度条，刷新 DSH 页面或重开窗口。首次加载需要从 GitHub 拉取依赖，网络不通时可先克隆到本地，再用绝对路径作为 `target` 安装。
 
-### 从源码安装到当前用户 profile
+### 克隆源码与本地开发
 
 ```bash
 git clone https://github.com/Jchase0126/dsh-todo-progress.git
@@ -31,7 +31,10 @@ cd dsh-todo-progress
 npm test
 ```
 
-然后在 DSH 中用本地目录路径安装（或写入 profile 的 `dependencies`，再让插件管理器加载）。升级时先拉取新提交，再 `set_plugin` 启用该插件；若客户端 bundle 没热更新，刷新页面。
+当前用户的 DSH Desktop profile 是通过 `plugin_manager.install_bundle` 从 `github:Jchase0126/dsh-todo-progress` 安装的（`package.json` 记录该 spec，`pnpm-lock.yaml` 锁定到具体 commit 的 codeload 压缩包），安装目录是 profile 下的独立副本，**不直接跟随本地源码目录**。
+
+- 做实验时：改本地仓库并跑 `npm test`；若要让本地 DSH 立即加载改动，可先用 `remove_bundle` 移除 GitHub 版，再用本地仓库的绝对路径 `install_bundle`（pnpm 会记录为本地链接/副本）。
+- 发布新版本时：提交并推送到 `main`，在 DSH 中重新安装该 bundle（必要时先 `remove_bundle`；或更新 profile 的锁文件到新 commit），然后 `set_plugin(enabled: true)` 或刷新页面。已在运行的 profile 仍使用安装时的快照，不会自动跟踪 GitHub 新提交。
 
 ## 工作方式
 
@@ -60,7 +63,7 @@ npm test          # HOST_OK / CLIENT_OK
 - `test/host.test.mjs`：校验工具 schema（21 个 5% 步值枚举）、拒绝非法进度、旧值吸附、投影、热重载冲突重试。
 - `test/client.test.mjs`：用最小 React mock 渲染面板，校验 5% 步进、每任务进度条、折叠切换和空列表隐藏。
 
-改完代码后，让 DSH 插件管理器对 `include:todo-progress` 执行 `set_plugin(enabled: true)` 热重载。修改宿主端时需确认自定义 `todo_write` 仍成功挂载（内置回退实现不认识 `progress` 字段）。
+安装为本地源码路径时，改完代码后让 DSH 插件管理器对 `include:todo-progress` 执行 `set_plugin(enabled: true)` 热重载即可；安装自 GitHub 时需先重新安装新快照。修改宿主端时需确认自定义 `todo_write` 仍成功挂载（内置回退实现不认识 `progress` 字段）。
 
 Rust 复写/混合实现的可行性见 [docs/rust-feasibility.md](docs/rust-feasibility.md)。
 
