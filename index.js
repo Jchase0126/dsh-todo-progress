@@ -5,6 +5,14 @@
  * built-in `todo_write` tool in every live agent's tool scope. The original
  * `todo/write` session event is still the source of truth; each entry simply
  * carries an additional `progress` percentage that the web client renders.
+ *
+ * The host half also keeps progress from sticking:
+ * 1. A compact reminder is injected through `tools/post-execute` when the model
+ *    goes several steps/tool calls without refreshing an unfinished list.
+ * 2. On `agent/turn-stopping`, unfinished items are closed through one final
+ *    `todo/write` snapshot when a normal turn ends after real work. Idle
+ *    sessions left stale by an earlier turn are reconciled on load for the
+ *    same reason.
  */
 
 const STATUSES = ['pending', 'in_progress', 'completed']
@@ -14,9 +22,13 @@ const PROGRESS_STEP = 5
 const PROGRESS_VALUES = Array.from({ length: 100 / PROGRESS_STEP + 1 }, (_, index) => index * PROGRESS_STEP)
 
 export const name = 'dsh-todo-progress'
-export const inject = ['tools', 'sessionProjections', 'agents']
+export const inject = ['tools', 'sessionProjections', 'agents', 'sessions']
 
 const VALID_STATUS = new Set(STATUSES)
+const REMINDER_SOURCE_KIND = 'todo-progress-reminder'
+const INTERACTIVE_STOP_TOOLS = new Set(['ask_user_question', 'exit_plan_mode'])
+const DEFAULT_STEP_THRESHOLD = 2
+const DEFAULT_CALL_THRESHOLD = 5
 
 function clampProgress(value, status) {
   if (status === 'completed') return 100
@@ -194,6 +206,173 @@ function validateTodos(raw) {
   return todos
 }
 
+/** Whether a todo list exists and still has at least one unfinished item. */
+function hasIncompleteTodos(todos) {
+  return Array.isArray(todos) && todos.some((item) => item && item.status !== 'completed')
+}
+
+function positiveInteger(value, fallback) {
+  return Number.isInteger(value) && value >= 1 ? value : fallback
+}
+
+/** Deep-freeze a plain JSON message object in place. */
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object') return value
+  Object.freeze(value)
+  for (const key of Object.keys(value)) deepFreeze(value[key])
+  return value
+}
+
+function createReminderMessage(todos, stepsSince, callsSince) {
+  const normalized = normalizeStoredTodos(todos)
+  const done = normalized.filter((item) => item.status === 'completed').length
+  const lines = normalized
+    .map((item, index) => `${index + 1}. [${item.status} ${item.progress}%] ${item.content}`)
+    .join('\n')
+  const active = normalized.find((item) => item.status === 'in_progress')
+  const summary =
+    active === undefined
+      ? `${done}/${normalized.length} completed`
+      : `${done}/${normalized.length} completed · ${active.content}`
+  const text = [
+    `Task progress reminder (${done}/${normalized.length} completed; ${stepsSince} step(s) / ${callsSince} tool call(s) since the last todo_write):`,
+    lines,
+    'If any task above has moved forward, call `todo_write` with the COMPLETE updated list in your next step. Update each task\'s progress in 5-point steps (0, 5, ..., 100), mark finished tasks `completed` with 100%, and mark every finished item completed before your final reply.',
+  ].join('\n')
+  return deepFreeze({
+    id: globalThis.crypto.randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: REMINDER_SOURCE_KIND,
+      form: 'notice',
+      summary,
+    },
+  })
+}
+
+function prependContext(ours, theirs) {
+  return [ours, ...(theirs ?? [])]
+}
+
+function createEmptyState() {
+  return {
+    lastSeq: -1,
+    openTurn: null,
+    openStep: null,
+    lastTurnEndReason: null,
+    lastTodos: null,
+    workToolsAfterFirstTodo: 0,
+    stepsSinceTodoWrite: 0,
+    callsSinceTodoWrite: 0,
+    expectedToolCallsInStep: 0,
+    seenPostExecuteInStep: 0,
+    currentStepHasTodoWrite: false,
+    currentStepReminded: false,
+    lastStepHadInteractiveStop: false,
+    lastAssistantInterrupted: false,
+  }
+}
+
+function resetForTurn(state, turn) {
+  state.openTurn = turn
+  state.openStep = null
+  state.lastTurnEndReason = null
+  state.lastTodos = null
+  state.workToolsAfterFirstTodo = 0
+  state.stepsSinceTodoWrite = 0
+  state.callsSinceTodoWrite = 0
+  state.expectedToolCallsInStep = 0
+  state.seenPostExecuteInStep = 0
+  state.currentStepHasTodoWrite = false
+  state.currentStepReminded = false
+  state.lastStepHadInteractiveStop = false
+  state.lastAssistantInterrupted = false
+}
+
+/**
+ * Fold one committed session event into a session's guard state. Events arrive
+ * in order; the seq guard makes seeding plus live updates idempotent.
+ */
+function advanceState(state, event) {
+  if (event === null || typeof event !== 'object') return
+  if (typeof event.seq === 'number') {
+    if (event.seq <= state.lastSeq) return
+    state.lastSeq = event.seq
+  }
+
+  switch (event.type) {
+    case 'turn/start':
+      resetForTurn(state, event.data?.turn)
+      break
+    case 'turn/end':
+      state.openTurn = null
+      state.openStep = null
+      state.lastTurnEndReason = event.data?.reason?.kind ?? null
+      break
+    case 'step/start':
+      state.openStep = event.data?.step ?? null
+      state.expectedToolCallsInStep = 0
+      state.seenPostExecuteInStep = 0
+      state.currentStepHasTodoWrite = false
+      state.currentStepReminded = false
+      state.lastStepHadInteractiveStop = false
+      break
+    case 'step/end':
+      state.openStep = null
+      break
+    case 'assistant/message': {
+      const data = event.data ?? {}
+      state.lastAssistantInterrupted =
+        data.interrupted === true || data.message?.interrupted === true
+      const content = Array.isArray(data.message?.content) ? data.message.content : []
+      const toolCalls = content.filter((block) => block !== null && block?.type === 'tool-call')
+      state.expectedToolCallsInStep = toolCalls.length
+      state.seenPostExecuteInStep = 0
+      if (toolCalls.length > 0) {
+        const hasTodoWrite = toolCalls.some((block) => block.name === TOOL_NAME)
+        state.currentStepHasTodoWrite = hasTodoWrite
+        state.lastStepHadInteractiveStop = toolCalls.some((block) =>
+          INTERACTIVE_STOP_TOOLS.has(block.name),
+        )
+        if (hasTodoWrite) {
+          state.stepsSinceTodoWrite = 0
+          state.callsSinceTodoWrite = 0
+        } else if (hasIncompleteTodos(state.lastTodos)) {
+          state.stepsSinceTodoWrite += 1
+        }
+      }
+      break
+    }
+    case 'todo/write':
+      state.lastTodos = normalizeStoredTodos(event.data?.todos)
+      state.currentStepHasTodoWrite = true
+      state.stepsSinceTodoWrite = 0
+      state.callsSinceTodoWrite = 0
+      break
+    case 'tool/call':
+    case 'tool/ptc-dispatch-start': {
+      const toolName = event.data?.name
+      if (toolName === TOOL_NAME) {
+        state.currentStepHasTodoWrite = true
+        state.stepsSinceTodoWrite = 0
+        state.callsSinceTodoWrite = 0
+      } else if (typeof toolName === 'string' && state.lastTodos !== null) {
+        state.workToolsAfterFirstTodo += 1
+        if (!state.currentStepHasTodoWrite && hasIncompleteTodos(state.lastTodos)) {
+          state.callsSinceTodoWrite += 1
+        }
+        if (INTERACTIVE_STOP_TOOLS.has(toolName)) {
+          state.lastStepHadInteractiveStop = true
+        }
+      }
+      break
+    }
+    default:
+      break
+  }
+}
+
 const todoProgressTool = {
   name: TOOL_NAME,
   host: 'independent',
@@ -238,8 +417,8 @@ const todoProgressTool = {
   },
 }
 
-export async function apply(ctx) {
-  await ctx.sessionProjections.register({
+export async function apply(ctx, rawConfig = {}) {
+  const projection = await ctx.sessionProjections.register({
     key: PROJECTION_KEY,
     stateVersion: 1,
     stateSchema: todosProgressSchema,
@@ -257,6 +436,97 @@ export async function apply(ctx) {
   })
 
   let disposed = false
+  const stepThreshold = positiveInteger(rawConfig?.stepThreshold, DEFAULT_STEP_THRESHOLD)
+  const callThreshold = positiveInteger(rawConfig?.callThreshold, DEFAULT_CALL_THRESHOLD)
+  const autoCompleteOnTurnEnd =
+    typeof rawConfig?.autoCompleteOnTurnEnd === 'boolean' ? rawConfig.autoCompleteOnTurnEnd : true
+  const states = new WeakMap()
+
+  /** Seed a session's guard state from its committed log on first use. */
+  const stateFor = (session) => {
+    let state = states.get(session)
+    if (state !== undefined) return state
+    state = createEmptyState()
+    try {
+      const events = session.snapshotEvents()
+      let startIndex = 0
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (events[index]?.type === 'turn/start') {
+          startIndex = index
+          break
+        }
+      }
+      for (let index = startIndex; index < events.length; index += 1) {
+        advanceState(state, events[index])
+      }
+    } catch {
+      // A cold or disposed session has no readable log; tracking restarts empty.
+    }
+    states.set(session, state)
+    return state
+  }
+
+  const currentTodos = (session, state) => {
+    try {
+      if (typeof projection?.stateOf === 'function') {
+        const projected = projection.stateOf(session)
+        if (Array.isArray(projected)) return normalizeStoredTodos(projected)
+      } else if (typeof ctx.sessionProjections.stateOf === 'function') {
+        const projected = ctx.sessionProjections.stateOf(session, PROJECTION_KEY)
+        if (Array.isArray(projected)) return normalizeStoredTodos(projected)
+      }
+    } catch {
+      // The projection registry may be absent in a minimal composition.
+    }
+    return normalizeStoredTodos(state.lastTodos)
+  }
+
+  const listSessions = () => {
+    if (typeof ctx.sessions?.list !== 'function') return []
+    try {
+      return ctx.sessions.list()
+    } catch {
+      return []
+    }
+  }
+
+  const completeTodos = (session, todos, where) => {
+    const completedTodos = normalizeStoredTodos(todos).map((item) => ({
+      content: item.content,
+      status: 'completed',
+      progress: 100,
+    }))
+    if (completedTodos.length === 0) return false
+    try {
+      session.append('todo/write', { todos: completedTodos })
+      return true
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-todo-progress: could not complete todos ${where}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+      return false
+    }
+  }
+
+  const qualifiesForCompletion = (state, todos) =>
+    hasIncompleteTodos(todos) &&
+    (state.workToolsAfterFirstTodo > 0 ||
+      todos.some((item) => item !== null && item?.status === 'completed'))
+
+  /** Heal stale lists from earlier idle sessions when this plugin (re)loads. */
+  const reconcileIdleSession = (session) => {
+    if (!autoCompleteOnTurnEnd || disposed) return
+    const state = stateFor(session)
+    if (state.openTurn !== null || state.openStep !== null) return
+    if (state.lastTurnEndReason !== 'completed') return
+    if (state.lastAssistantInterrupted || state.lastStepHadInteractiveStop) return
+    const todos = currentTodos(session, state)
+    if (!qualifiesForCompletion(state, todos)) return
+    completeTodos(session, todos, 'when loading an idle session')
+  }
+
   /** agent -> disposer which removes this plugin's tool from that agent's scope */
   const mounts = new Map()
   /** agent -> pending retry timer for a remount that collided with the outgoing plugin copy */
@@ -321,6 +591,86 @@ export async function apply(ctx) {
   })
 
   for (const agent of ctx.agents.list()) mount(agent)
+
+  // --- progress guard -------------------------------------------------------
+  ctx.on('session/created', (session) => {
+    states.delete(session)
+    stateFor(session)
+    // session/created fires while the session is still being announced; appends
+    // become legal immediately afterwards, so heal stale idle lists in a microtask.
+    queueMicrotask(() => reconcileIdleSession(session))
+  })
+  ctx.on('session/disposed', (session) => {
+    states.delete(session)
+  })
+  ctx.on('session/event', (session, event) => {
+    advanceState(stateFor(session), event)
+  })
+
+  for (const session of listSessions()) reconcileIdleSession(session)
+
+  ctx.on('tools/post-execute', async (exec, _result, next) => {
+    const downstream = await next()
+    const agent = exec?.agent
+    if (agent === undefined || agent.session === undefined) return downstream
+    // Nested run_code calls have their own post-execute; the top-level call is
+    // the one that ends a step's batch.
+    if (exec.parent !== undefined) return downstream
+
+    const session = agent.session
+    const state = stateFor(session)
+    state.seenPostExecuteInStep += 1
+    if (exec.name === TOOL_NAME || state.currentStepHasTodoWrite) return downstream
+    if (state.currentStepReminded || state.lastStepHadInteractiveStop) return downstream
+    if (
+      state.expectedToolCallsInStep > 0 &&
+      state.seenPostExecuteInStep < state.expectedToolCallsInStep
+    ) {
+      return downstream
+    }
+
+    const todos = currentTodos(session, state)
+    if (!hasIncompleteTodos(todos)) return downstream
+    const hitStepThreshold = state.stepsSinceTodoWrite >= stepThreshold
+    const hitCallThreshold =
+      state.stepsSinceTodoWrite >= 1 && state.callsSinceTodoWrite >= callThreshold
+    if (!hitStepThreshold && !hitCallThreshold) return downstream
+
+    const stepsSince = state.stepsSinceTodoWrite
+    const callsSince = state.callsSinceTodoWrite
+    state.currentStepReminded = true
+    state.stepsSinceTodoWrite = 0
+    state.callsSinceTodoWrite = 0
+    const reminder = createReminderMessage(todos, stepsSince, callsSince)
+
+    if (downstream?.kind === 'block') {
+      return {
+        kind: 'block',
+        feedback: downstream.feedback,
+        additionalContexts: prependContext(reminder, downstream.additionalContexts),
+      }
+    }
+    return {
+      ...(downstream ?? {}),
+      additionalContexts: prependContext(reminder, downstream?.additionalContexts),
+    }
+  })
+
+  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+    if (!autoCompleteOnTurnEnd || signal?.aborted) return
+    // Fresh steering means another step is already queued; the turn is not over.
+    if (agent?.inbox?.nextStep && agent.inbox.nextStep.length > 0) return
+
+    const session = agent?.session
+    if (session === undefined) return
+    const state = stateFor(session)
+    if (state.openTurn !== turn || state.openStep !== null) return
+    if (state.lastAssistantInterrupted || state.lastStepHadInteractiveStop) return
+
+    const todos = currentTodos(session, state)
+    if (!qualifiesForCompletion(state, todos)) return
+    completeTodos(session, todos, 'at turn end')
+  })
 
   ctx.effect(() => () => {
     disposed = true
