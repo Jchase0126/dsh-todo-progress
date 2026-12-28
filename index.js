@@ -442,37 +442,22 @@ export async function apply(ctx, rawConfig = {}) {
     typeof rawConfig?.autoCompleteOnTurnEnd === 'boolean' ? rawConfig.autoCompleteOnTurnEnd : true
   const states = new WeakMap()
 
-  /** Seed a session's guard state from its committed log on first use. */
-  const stateFor = (session) => {
-    let state = states.get(session)
-    if (state !== undefined) return state
-    state = createEmptyState()
+  /** Read committed history through the asynchronous DSH 0.4 session API. */
+  const readSessionEvents = async (session) => {
+    if (typeof session?.readEvents !== 'function') return []
     try {
-      const events = session.snapshotEvents()
-      let startIndex = 0
-      for (let index = events.length - 1; index >= 0; index -= 1) {
-        if (events[index]?.type === 'turn/start') {
-          startIndex = index
-          break
-        }
-      }
-      for (let index = startIndex; index < events.length; index += 1) {
-        advanceState(state, events[index])
-      }
+      const events = await session.readEvents()
+      return Array.isArray(events) ? events : []
     } catch {
       // A cold or disposed session has no readable log; tracking restarts empty.
+      return []
     }
-    states.set(session, state)
-    return state
   }
 
   const currentTodos = (session, state) => {
     try {
       if (typeof projection?.stateOf === 'function') {
         const projected = projection.stateOf(session)
-        if (Array.isArray(projected)) return normalizeStoredTodos(projected)
-      } else if (typeof ctx.sessionProjections.stateOf === 'function') {
-        const projected = ctx.sessionProjections.stateOf(session, PROJECTION_KEY)
         if (Array.isArray(projected)) return normalizeStoredTodos(projected)
       }
     } catch {
@@ -516,9 +501,8 @@ export async function apply(ctx, rawConfig = {}) {
       todos.some((item) => item !== null && item?.status === 'completed'))
 
   /** Heal stale lists from earlier idle sessions when this plugin (re)loads. */
-  const reconcileIdleSession = (session) => {
+  const reconcileIdleSession = (session, state) => {
     if (!autoCompleteOnTurnEnd || disposed) return
-    const state = stateFor(session)
     if (state.openTurn !== null || state.openStep !== null) return
     if (state.lastTurnEndReason !== 'completed') return
     if (state.lastAssistantInterrupted || state.lastStepHadInteractiveStop) return
@@ -526,6 +510,41 @@ export async function apply(ctx, rawConfig = {}) {
     if (!qualifiesForCompletion(state, todos)) return
     completeTodos(session, todos, 'when loading an idle session')
   }
+
+  /**
+   * Seed guard state from committed history. `Session.readEvents()` captures
+   * its range when called; events committed while it is in flight are buffered
+   * in `pending` and folded in order after the snapshot.
+   */
+  const seedSession = (session) => {
+    const existing = states.get(session)
+    if (existing !== undefined) return existing
+    const record = { state: createEmptyState(), ready: false, pending: [], promise: null }
+    states.set(session, record)
+    record.promise = (async () => {
+      const events = await readSessionEvents(session)
+      if (states.get(session) !== record || disposed) return record.state
+      let startIndex = 0
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (events[index]?.type === 'turn/start') {
+          startIndex = index
+          break
+        }
+      }
+      for (let index = startIndex; index < events.length; index += 1) {
+        advanceState(record.state, events[index])
+      }
+      for (const event of record.pending) advanceState(record.state, event)
+      record.pending = []
+      record.ready = true
+      reconcileIdleSession(session, record.state)
+      return record.state
+    })()
+    return record
+  }
+
+  /** Resolve a session's seeded guard state. */
+  const stateFor = async (session) => (await seedSession(session).promise)
 
   /** agent -> disposer which removes this plugin's tool from that agent's scope */
   const mounts = new Map()
@@ -595,19 +614,25 @@ export async function apply(ctx, rawConfig = {}) {
   // --- progress guard -------------------------------------------------------
   ctx.on('session/created', (session) => {
     states.delete(session)
-    stateFor(session)
-    // session/created fires while the session is still being announced; appends
-    // become legal immediately afterwards, so heal stale idle lists in a microtask.
-    queueMicrotask(() => reconcileIdleSession(session))
+    // readEvents resolves asynchronously, so stale idle lists are healed after
+    // the session announcement has settled.
+    seedSession(session)
   })
   ctx.on('session/disposed', (session) => {
     states.delete(session)
   })
   ctx.on('session/event', (session, event) => {
-    advanceState(stateFor(session), event)
+    const record = seedSession(session)
+    if (record.ready) advanceState(record.state, event)
+    else record.pending.push(event)
   })
 
-  for (const session of listSessions()) reconcileIdleSession(session)
+  await Promise.all(
+    listSessions().map(async (session) => {
+      const state = await stateFor(session)
+      reconcileIdleSession(session, state)
+    }),
+  )
 
   ctx.on('tools/post-execute', async (exec, _result, next) => {
     const downstream = await next()
@@ -618,7 +643,8 @@ export async function apply(ctx, rawConfig = {}) {
     if (exec.parent !== undefined) return downstream
 
     const session = agent.session
-    const state = stateFor(session)
+    const state = await stateFor(session)
+    if (disposed) return downstream
     state.seenPostExecuteInStep += 1
     if (exec.name === TOOL_NAME || state.currentStepHasTodoWrite) return downstream
     if (state.currentStepReminded || state.lastStepHadInteractiveStop) return downstream
@@ -656,14 +682,16 @@ export async function apply(ctx, rawConfig = {}) {
     }
   })
 
-  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+  ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
     if (!autoCompleteOnTurnEnd || signal?.aborted) return
     // Fresh steering means another step is already queued; the turn is not over.
     if (agent?.inbox?.nextStep && agent.inbox.nextStep.length > 0) return
 
     const session = agent?.session
     if (session === undefined) return
-    const state = stateFor(session)
+    const state = await stateFor(session)
+    if (disposed || signal?.aborted) return
+    if (agent?.inbox?.nextStep && agent.inbox.nextStep.length > 0) return
     if (state.openTurn !== turn || state.openStep !== null) return
     if (state.lastAssistantInterrupted || state.lastStepHadInteractiveStop) return
 

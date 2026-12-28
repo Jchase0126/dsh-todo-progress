@@ -5,13 +5,20 @@ const handlers = new Map()
 const effects = []
 const registeredScopes = []
 let projection
+let projectionHandle
 
 const makeLogHarness = (initial = []) => {
   let seq = initial.at(-1)?.seq ?? 0
+  let readEventsCalls = 0
   const log = [...initial]
   const session = {
+    readEvents() {
+      readEventsCalls += 1
+      // DSH 0.4 exposes asynchronous history reads; snapshotEvents is deprecated.
+      return Promise.resolve([...log])
+    },
     snapshotEvents() {
-      return [...log]
+      throw new Error('deprecated snapshotEvents must not be called')
     },
     append(type, data) {
       const event = { type, seq: ++seq, time: Date.now(), data }
@@ -23,6 +30,9 @@ const makeLogHarness = (initial = []) => {
   return {
     session,
     log,
+    get readEventsCalls() {
+      return readEventsCalls
+    },
     emit(event) {
       const committed = { seq: ++seq, time: Date.now(), ...event }
       log.push(committed)
@@ -74,7 +84,17 @@ const makeAgent = (id) => {
 
 const ctx = {
   logger: { info() {}, warn(...a) { console.error('WARN', ...a) } },
-  sessionProjections: { async register(def) { projection = def } },
+  sessionProjections: {
+    async register(def) {
+      projection = def
+      projectionHandle = {
+        stateOf() { return undefined },
+        async dispose() {},
+      }
+      return projectionHandle
+    },
+    stateOf() { throw new Error('deprecated service stateOf must not be used') },
+  },
   agents: { list: () => [makeAgent('a-live')] },
   sessions: { list: () => [staleHarness.session] },
   tools: { register() { throw new Error('root tool registration should not be used') } },
@@ -88,7 +108,9 @@ const ctx = {
 
 await plugin.apply(ctx)
 assert.ok(projection, 'projection registered')
+assert.ok(projectionHandle, 'projection handle returned by DSH 0.4 register')
 assert.equal(projection.key, 'todosProgress')
+assert.ok(staleHarness.readEventsCalls > 0, 'idle session is seeded through readEvents')
 assert.equal(staleHarness.log.length, 7, 'idle stale session should be repaired on plugin load')
 assert.equal(staleHarness.log[6].type, 'todo/write')
 assert.deepEqual(
@@ -223,13 +245,13 @@ const staleSeed = [
   { type: 'turn/end', seq: 6, data: { turn: 1, reason: { kind: 'completed' } } },
 ]
 
-// session/created fires before append is legal; the microtask must heal the
-// historical stale list once the announcement has settled.
+// session/created fires before append is legal; asynchronous history seeding
+// must heal the stale list once the announcement has settled.
 const resumed = makeLogHarness(staleSeed)
 handlers.get('session/created')(resumed.session)
 check(resumed.log.length === 6, 'no append during session/created')
-await Promise.resolve()
-check(resumed.log.length === 7, 'microtask should reconcile stale session')
+await new Promise((resolve) => setImmediate(resolve))
+check(resumed.log.length === 7, 'async seeding should reconcile stale session')
 assert.equal(resumed.log[6].type, 'todo/write')
 assert.deepEqual(
   resumed.log[6].data.todos.map(({ status, progress }) => [status, progress]),
