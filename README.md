@@ -4,11 +4,11 @@
 
 ![逐任务进度效果](preview.png)
 
-本仓库是面向 DSH `0.4.0-rc.1` 的本地实现发布版（不是 `Oak-liuhj/dsh-todo-progress` 上游仓库的代码镜像）。预览图来自真实会话任务面板。
+本仓库是面向 DSH `0.4.0-rc.2` 的本地实现发布版（不是 `Oak-liuhj/dsh-todo-progress` 上游仓库的代码镜像）。预览图来自真实会话任务面板。
 
 ## 安装
 
-已验证环境：DSH Desktop `0.4.0-rc.1`，Windows；`package.json` 通过 `engines.dsh: "^0.4.0-rc.1"` 声明兼容范围。
+已验证环境：DSH Desktop `0.4.0-rc.2`，Windows；`package.json` 通过 `engines.dsh: "^0.4.0-rc.2"` 声明兼容范围。
 
 ### 通过 DSH 插件管理安装
 
@@ -31,17 +31,17 @@ cd dsh-todo-progress
 npm test
 ```
 
-当前用户的 DSH Desktop profile 是通过 `plugin_manager.install_bundle` 从 `github:Jchase0126/dsh-todo-progress` 安装的（`package.json` 记录该 spec，`pnpm-lock.yaml` 锁定到具体 commit 的 codeload 压缩包），安装目录是 profile 下的独立副本，**不直接跟随本地源码目录**。
+当前用户的 DSH Desktop profile 通过 `plugin_manager.install_bundle` 的本地绝对路径安装，profile 的 `node_modules/dsh-todo-progress` 链接到本地仓库目录。这种方式便于本地修改后立即重载验证；从 GitHub 安装时则是 profile 下的独立安装副本，不直接跟随本地源码目录。
 
-- 做实验时：改本地仓库并跑 `npm test`；若要让本地 DSH 立即加载改动，可先用 `remove_bundle` 移除 GitHub 版，再用本地仓库的绝对路径 `install_bundle`（pnpm 会记录为本地链接/副本）。
+- 做实验时：改本地仓库并跑 `npm test`；若要让本地 DSH 立即加载改动，可先用 `remove_bundle` 移除 GitHub 版，再用本地仓库的绝对路径 `install_bundle`，或对已链接的本地 bundle 重新调用 `set_plugin(enabled: true)` 触发重载。
 - 发布新版本时：提交并推送到 `main`，在 DSH 中通过 `plugin_manager` 重新安装该 bundle（必要时先 `remove_bundle`），然后 `set_plugin(enabled: true)` 或刷新页面。已在运行的 profile 仍使用安装时的快照，不会自动跟踪 GitHub 新提交。
 
 ## DSH 0.4 兼容性
 
 - 宿主端使用 `Session.readEvents()` 异步读取已提交的会话历史；读取期间到达的实时 `session/event` 会先缓冲，快照到达后按序合并。旧会话自愈仍在会话载入后异步完成。
 - 投影状态改由 `sessionProjections.register()` 返回的句柄（`handle.stateOf(session)`）读取，不再调用 0.4 已弃用的同步 `snapshotEvents()` / `ownEvents()` 或服务级 `stateOf()`。
-- 界面端仍注册在 `conversation.input.dock` 的 `todo` 槽位（`priority: -1` 覆盖内置任务面板）；该槽位与工具 `tools/post-execute`、`agent/turn-stopping` 等钩子在 0.4.0-rc.1 中继续可用。
-- 兼容范围以 `package.json` 的 `engines.dsh` 为准；本版验证于 `0.4.0-rc.1`，不承诺更早的 DSH 版本。
+- 界面端仍注册在 `conversation.input.dock` 的 `todo` 槽位（`priority: -1` 覆盖内置任务面板）；该槽位与工具 `tools/post-execute`、`agent/turn-stopping` 等钩子在 0.4.0-rc.2 中继续可用。
+- 兼容范围以 `package.json` 的 `engines.dsh` 为准；本版验证于 `0.4.0-rc.2`，不承诺更早的 DSH 版本。
 
 ## 工作方式
 

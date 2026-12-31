@@ -1,6 +1,6 @@
 {
   "name": "dsh-todo-progress",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Per-task progress bars for the deepseek harness todo list.",
   "type": "module",
   "repository": {
@@ -34,7 +34,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "dsh": "^0.4.0-rc.1"
+    "dsh": "^0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {
